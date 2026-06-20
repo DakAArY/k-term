@@ -71,6 +71,13 @@ fn brighten(color: [u8; 3]) -> [u8; 3] {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum CursorStyle {
+    Block,
+    Underline,
+    Bar,
+}
+
 pub struct Terminal {
     pub cols: usize,
     pub rows: usize,
@@ -87,6 +94,9 @@ pub struct Terminal {
     pub saved_cursor_y: usize,
     bold: bool,
     pending_wrap: bool,
+    pub cursor_style: CursorStyle,
+    pub cursor_blink: bool,
+    pub bracketed_paste: bool,
 }
 
 impl Terminal {
@@ -107,6 +117,9 @@ impl Terminal {
             saved_cursor_y: 0,
             bold: false,
             pending_wrap: false,
+            cursor_style: CursorStyle::Block,
+            cursor_blink: true,
+            bracketed_paste: false,
         }
     }
 
@@ -308,6 +321,7 @@ impl Perform for Terminal {
                                 self.use_alt_screen = true;
                                 self.alt = Grid::new(self.cols, self.rows, self.default_fg, self.default_bg);
                             }
+                            2004 => { self.bracketed_paste = true; }
                             1    => {}
                             7    => {}
                             _    => {}
@@ -325,6 +339,7 @@ impl Perform for Terminal {
                                 self.primary.cursor_x = self.saved_cursor_x.min(self.cols.saturating_sub(1));
                                 self.primary.cursor_y = self.saved_cursor_y.min(self.rows.saturating_sub(1));
                             }
+                            2004 => { self.bracketed_paste = false; }
                             1    => {}
                             7    => {}
                             _    => {}
@@ -332,6 +347,20 @@ impl Perform for Terminal {
                     }
                     self.dirty = true;
                     return;
+                }
+                'q' => {
+                    if intermediates.first() == Some(&b' ') {
+                        let style = args.next().unwrap_or(0);
+                        match style {
+                            0 | 1 => { self.cursor_style = CursorStyle::Block; self.cursor_blink = true; },
+                            2 => { self.cursor_style = CursorStyle::Block; self.cursor_blink = false; },
+                            3 => { self.cursor_style = CursorStyle::Underline; self.cursor_blink = true; },
+                            4 => { self.cursor_style = CursorStyle::Underline; self.cursor_blink = false; },
+                            5 => { self.cursor_style = CursorStyle::Bar; self.cursor_blink = true; },
+                            6 => { self.cursor_style = CursorStyle::Bar; self.cursor_blink = false; },
+                            _ => {}
+                        }
+                    }
                 }
                 _ => {}
             }

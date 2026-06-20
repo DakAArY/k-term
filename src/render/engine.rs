@@ -9,7 +9,7 @@ use glyphon::{
 };
 
 use crate::config::KtermConfig;
-use crate::terminal::state::Terminal;
+use crate::terminal::state::{Terminal, CursorStyle};
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -305,12 +305,19 @@ impl RenderState {
             
             for x in 0..cols {
                 let cell = terminal.get_cell(x, y);
-                let is_cursor = terminal.is_cursor(x, y) && !terminal.hide_cursor;
+                let blink_visible = if terminal.cursor_blink {
+                    let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+                    (millis / 500) % 2 == 0
+                } else {
+                    true
+                };
+
+                let is_cursor = terminal.is_cursor(x, y) && !terminal.hide_cursor && blink_visible;
 
                 let mut fg = cell.fg;
                 let mut bg = cell.bg;
 
-                if is_cursor {
+                if is_cursor && terminal.cursor_style == CursorStyle::Block {
                     std::mem::swap(&mut fg, &mut bg);
                     if fg == bg {
                         fg = default_bg;
@@ -318,7 +325,7 @@ impl RenderState {
                     }
                 }
 
-                if bg != default_bg || is_cursor {
+                if bg != default_bg || (is_cursor && terminal.cursor_style == CursorStyle::Block) {
                     let left   = (margin_left + x as f32 * font_width).floor();
                     let right  = (margin_left + (x + 1) as f32 * font_width).ceil();
                     let top    = row_top.floor();
@@ -329,11 +336,7 @@ impl RenderState {
                     let ndc_t = 1.0 - (top    / win_h) * 2.0;
                     let ndc_b = 1.0 - (bottom / win_h) * 2.0;
 
-                    let c_color = [
-                        bg[0] as f32 / 255.0,
-                        bg[1] as f32 / 255.0,
-                        bg[2] as f32 / 255.0,
-                    ];
+                    let c_color = [bg[0] as f32 / 255.0, bg[1] as f32 / 255.0, bg[2] as f32 / 255.0];
                     
                     self.bg_vertices.extend_from_slice(&[
                         BgVertex { position: [ndc_l, ndc_t], color: c_color },
@@ -342,6 +345,39 @@ impl RenderState {
                         BgVertex { position: [ndc_r, ndc_t], color: c_color },
                         BgVertex { position: [ndc_l, ndc_b], color: c_color },
                         BgVertex { position: [ndc_r, ndc_b], color: c_color },
+                    ]);
+                }
+
+                if is_cursor && terminal.cursor_style != CursorStyle::Block {
+                    let cursor_color = [
+                        self.config_state.colors.foreground[0] as f32 / 255.0,
+                        self.config_state.colors.foreground[1] as f32 / 255.0,
+                        self.config_state.colors.foreground[2] as f32 / 255.0,
+                    ];
+
+                    let left   = (margin_left + x as f32 * font_width).floor();
+                    let right  = (margin_left + (x + 1) as f32 * font_width).ceil();
+                    let top    = row_top.floor();
+                    let bottom = (row_top + font_height).ceil();
+
+                    let (c_left, c_right, c_top, c_bottom) = match terminal.cursor_style {
+                        CursorStyle::Underline => (left, right, bottom - 2.0, bottom),
+                        CursorStyle::Bar => (left, left + 2.0, top, bottom),
+                        _ => (left, right, top, bottom)
+                    };
+
+                    let ndc_l = (c_left   / win_w) * 2.0 - 1.0;
+                    let ndc_r = (c_right  / win_w) * 2.0 - 1.0;
+                    let ndc_t = 1.0 - (c_top    / win_h) * 2.0;
+                    let ndc_b = 1.0 - (c_bottom / win_h) * 2.0;
+
+                    self.bg_vertices.extend_from_slice(&[
+                        BgVertex { position: [ndc_l, ndc_t], color: cursor_color },
+                        BgVertex { position: [ndc_l, ndc_b], color: cursor_color },
+                        BgVertex { position: [ndc_r, ndc_t], color: cursor_color },
+                        BgVertex { position: [ndc_r, ndc_t], color: cursor_color },
+                        BgVertex { position: [ndc_l, ndc_b], color: cursor_color },
+                        BgVertex { position: [ndc_r, ndc_b], color: cursor_color },
                     ]);
                 }
 

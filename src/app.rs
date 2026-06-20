@@ -8,12 +8,13 @@ use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::ModifiersState;
-use winit::window::{Window, WindowId};
+use winit::window::{self, Window, WindowId};
 
 use crate::config::KtermConfig;
 use crate::input::{keyboard::handle_keypress, AppMode};
 use crate::pty::shell::spawn_interactive_shell;
 use crate::render::engine::RenderState;
+use crate::terminal;
 use crate::terminal::state::Terminal;
 
 #[derive(Debug)]
@@ -38,9 +39,7 @@ impl ApplicationHandler<AppEvent> for KTermApp {
     
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
-            AppEvent::Wakeup => {
-                // Tomamos todo el texto pendiente y vaciamos el búfer instantáneamente
-                // Esto destraba el hilo del PTY en menos de 1 microsegundo.
+            AppEvent::Wakeup => { 
                 let mut b = self.pty_buffer.lock().unwrap();
                 let data = std::mem::take(&mut *b);
                 drop(b); 
@@ -63,7 +62,7 @@ impl ApplicationHandler<AppEvent> for KTermApp {
         if self.window.is_none() {
             let window_attributes = Window::default_attributes()
                 .with_title("k-term")
-                .with_maximized(true) // Arranca maximizado para un reflow perfecto
+                .with_maximized(true)
                 .with_transparent(true);
                 
             let window = Arc::new(event_loop.create_window(window_attributes).unwrap());
@@ -155,6 +154,18 @@ impl ApplicationHandler<AppEvent> for KTermApp {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        event_loop.set_control_flow(ControlFlow::WaitUntil(
+            std::time::Instant::now() + std::time::Duration::from_millis(500)
+        ));
+
+        if self.terminal.cursor_blink {
+            if let Some(window) = self.window.as_ref() {
+                window.request_redraw();
+            }
         }
     }
 }

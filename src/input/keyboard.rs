@@ -3,6 +3,7 @@ use std::io::Write;
 use winit::event::KeyEvent;
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
+use crate::terminal;
 use crate::terminal::state::Terminal;
 use super::AppMode;
 
@@ -26,7 +27,7 @@ pub fn handle_keypress(
     }
 
     match mode {
-        AppMode::Terminal => handle_terminal_mode(key_event, modifiers, writer),
+        AppMode::Terminal => handle_terminal_mode(key_event, modifiers, writer, terminal),
         AppMode::Navigation => handle_navigation_mode(key_event, modifiers, terminal),
     }
 }
@@ -35,6 +36,7 @@ fn handle_terminal_mode(
     key_event: &KeyEvent,
     modifiers: &ModifiersState,
     writer: &mut Box<dyn Write + Send>,
+    terminal: &Terminal,
 ) {
     match &key_event.logical_key {
         Key::Named(NamedKey::Enter) => { let _ = writer.write_all(b"\r"); }
@@ -51,7 +53,13 @@ fn handle_terminal_mode(
             if modifiers.control_key() && modifiers.shift_key() && char_str.to_lowercase() == "v" {
                 if let Ok(mut clipboard) = Clipboard::new() {
                     if let Ok(text) = clipboard.get_text() {
-                        let _ = writer.write_all(text.as_bytes());
+                        if terminal.bracketed_paste {
+                            let _ = writer.write_all(b"\x1b[200~");
+                            let _ = writer.write_all(text.as_bytes());
+                            let _ = writer.write_all(b"\x1b[201~");
+                        } else {
+                            let _ = writer.write_all(text.as_bytes());
+                        }
                     }
                 }
             } else if modifiers.control_key() && modifiers.shift_key() && char_str.to_lowercase() == "c" { 
