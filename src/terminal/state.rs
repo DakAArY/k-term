@@ -1,6 +1,8 @@
+use std::i32;
+
 use unicode_width::UnicodeWidthChar;
 use vte::Perform;
-use super::grid::{Cell, Grid};
+use super::grid::{Cell, Grid, SemanticType};
 
 fn color_256_to_rgb(color: u16) -> [u8; 3] {
     match color {
@@ -78,6 +80,15 @@ pub enum CursorStyle {
     Bar,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ShellState {
+    Unknown,
+    Prompt,
+    Input,
+    Executing,
+    Finished(i32),
+}
+
 pub struct Terminal {
     pub cols: usize,
     pub rows: usize,
@@ -97,6 +108,7 @@ pub struct Terminal {
     pub cursor_style: CursorStyle,
     pub cursor_blink: bool,
     pub bracketed_paste: bool,
+    pub shell_state: ShellState
 }
 
 impl Terminal {
@@ -120,6 +132,8 @@ impl Terminal {
             cursor_style: CursorStyle::Block,
             cursor_blink: true,
             bracketed_paste: false,
+            shell_state: ShellState::Unknown,
+
         }
     }
 
@@ -212,15 +226,36 @@ impl Terminal {
             i += 1;
         }
     }
+
+    #[inline]
+    pub fn get_row_semantic_type(&self, y: usize) -> SemanticType {
+        let screen = if self.use_alt_screen { &self.alt } else { &self.primary };
+
+        if screen.scroll_offset > 0 && y < screen.scroll_offset {
+            let sb_idx = screen.scrollback.len().saturating_sub(screen.scroll_offset).saturating_add(y);
+            if sb_idx < screen.scrollback.len() {
+                return screen.scrollback[sb_idx].semantic_type;
+            }
+        }
+
+        let grid_y = y.saturating_sub(screen.scroll_offset).min(screen.rows.saturating_sub(1));
+        screen.visible[grid_y].semantic_type
+    }
 }
 
 impl Perform for Terminal {
     fn print(&mut self, c: char) {
+        if c == '\u{200B}' || c == '\u{200C}' || c == '\u{200D}' || c == '\u{FEFF}' || c == '\u{200E}' || c == '\u{200F}' {
+            return;
+        }
         let cols = self.cols;
         let rows = self.rows;
         let fg = self.effective_fg();
         let bg = self.current_bg;
-        let char_width = c.width().unwrap_or(1).max(1);
+        let char_width = c.width().unwrap_or(1);
+        if char_width == 0 {
+            return;
+        }
         let screen = if self.use_alt_screen { &mut self.alt } else { &mut self.primary };
 
         if self.pending_wrap {
@@ -264,6 +299,15 @@ impl Perform for Terminal {
                 self.pending_wrap = true;
             }
         }
+
+        let current_semantic = match self.shell_state {
+            ShellState::Prompt => SemanticType::Prompt,
+            ShellState::Input => SemanticType::Input,
+            ShellState::Executing | ShellState::Finished(_)  => SemanticType::Output,
+            _ => SemanticType::None,
+        };
+        screen.visible[screen.cursor_y].semantic_type = current_semantic;
+
         self.dirty = true;
     }
 
@@ -291,6 +335,15 @@ impl Perform for Terminal {
                         screen.cursor_y += 1;
                     }
                 }
+
+                let cy = screen.cursor_y;
+                let current_semantic = match self.shell_state {
+                    ShellState::Prompt => SemanticType::Prompt,
+                    ShellState::Input => SemanticType::Input,
+                    ShellState::Executing | ShellState::Finished(_) => SemanticType::Output,
+                    _ => SemanticType::None,
+                };
+                screen.visible[cy].semantic_type = current_semantic;
             }
             13 => { screen.cursor_x = 0; }
             8 => {
@@ -403,6 +456,7 @@ impl Perform for Terminal {
                             cell.c = ' '; cell.fg = fill_fg; cell.bg = fill_bg;
                         }
                         for y in (cy + 1)..rows {
+                            screen.visible[y].semantic_type = SemanticType::None; 
                             for x in 0..cols {
                                 let cell = screen.get_cell_mut(x, y);
                                 cell.c = ' '; cell.fg = fill_fg; cell.bg = fill_bg;
@@ -411,6 +465,7 @@ impl Perform for Terminal {
                     }
                     1 => {
                         for y in 0..cy {
+                            screen.visible[y].semantic_type = SemanticType::None;    
                             for x in 0..cols {
                                 let cell = screen.get_cell_mut(x, y);
                                 cell.c = ' '; cell.fg = fill_fg; cell.bg = fill_bg;
@@ -423,6 +478,7 @@ impl Perform for Terminal {
                     }
                     2 => {
                         for y in 0..rows {
+                            screen.visible[y].semantic_type = SemanticType::None;    
                             for x in 0..cols {
                                 let cell = screen.get_cell_mut(x, y);
                                 cell.c = ' '; cell.fg = fill_fg; cell.bg = fill_bg;
@@ -431,6 +487,7 @@ impl Perform for Terminal {
                     }
                     3 => {
                         for y in 0..rows {
+                            screen.visible[y].semantic_type = SemanticType::None; 
                             for x in 0..cols {
                                 let cell = screen.get_cell_mut(x, y);
                                 cell.c = ' '; cell.fg = fill_fg; cell.bg = fill_bg;
@@ -603,7 +660,38 @@ impl Perform for Terminal {
     fn hook(&mut self, _params: &consts::Params, _intermediates: &[u8], _ignore: bool, _action: char) {}
     fn put(&mut self, _byte: u8) {}
     fn unhook(&mut self) {}
-    fn osc_dispatch(&mut self, _params: &[&[u8]], _bell_terminated: bool) {}
+    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        if params.is_empty() {
+            return;
+        }
+
+        if params[0] == b"133" && params.len() > 1 {
+            match  params[1] {
+                b"A" => {
+                    self.shell_state = ShellState::Prompt;
+                }
+                b"B" => {
+                    self.shell_state = ShellState::Input;
+                }
+                b"C" => {
+                    self.shell_state = ShellState::Executing;
+                }
+                b"D" => {
+                    let exit_code = if params.len() > 2 {
+                        std::str::from_utf8(params[2])
+                            .unwrap_or("0")
+                            .parse::<i32>()
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    self.shell_state = ShellState::Finished(exit_code);
+                }
+                _ => {}
+            }
+            self.dirty = true;
+        }
+    }
 
     fn esc_dispatch(&mut self, _intermediates: &[u8], _ignore: bool, byte: u8) {
         self.pending_wrap = false;

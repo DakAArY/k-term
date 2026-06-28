@@ -19,13 +19,17 @@ impl Default for FontConfig {
 pub struct ColorConfig {
     pub background: [u8; 3],
     pub foreground: [u8; 3],
+    pub semantic_prompt: [u8; 3],
+    pub semantic_output: [u8; 3],
 }
 
 impl Default for ColorConfig {
     fn default() -> Self {
         Self {
-            background: [18, 18, 18],
-            foreground: [220, 220, 220],
+            background: [14, 14, 18],
+            foreground: [205, 214, 244],
+            semantic_prompt: [30, 30, 46],
+            semantic_output: [17, 17, 27],
         }
     }
 }

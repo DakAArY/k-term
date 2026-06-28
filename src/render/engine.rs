@@ -3,6 +3,7 @@ use std::f32;
 use std::sync::Arc;
 use winit::window::Window;
 use wgpu::util::DeviceExt;
+use std::time::Instant;
 use glyphon::{
     Attrs, Buffer as TextBuffer, Cache, Color, Family, FontSystem, Metrics, Resolution, Shaping, SwashCache, TextArea,
     TextAtlas, TextBounds, TextRenderer, Viewport, Weight,
@@ -11,11 +12,24 @@ use glyphon::{
 use crate::config::KtermConfig;
 use crate::terminal::state::{Terminal, CursorStyle};
 
+use crate::terminal::grid::SemanticType;
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct ShaderUniforms {
+    resolution: [f32; 2],
+    time: f32,
+    opacity: f32,
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct BgVertex {
     position: [f32; 2],
     color: [f32; 3],
+    uv: [f32; 2],
+    rect_size: [f32; 2],
+    is_sdf: u32,
 }
 
 impl BgVertex {
@@ -24,20 +38,16 @@ impl BgVertex {
             array_stride: std::mem::size_of::<BgVertex>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 2]>() as wgpu::BufferAddress,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
+                wgpu::VertexAttribute { offset: 0,  shader_location: 0, format: wgpu::VertexFormat::Float32x2 },
+                wgpu::VertexAttribute { offset: 8,  shader_location: 1, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 20, shader_location: 2, format: wgpu::VertexFormat::Float32x2 },
+                wgpu::VertexAttribute { offset: 28, shader_location: 3, format: wgpu::VertexFormat::Float32x2 },
+                wgpu::VertexAttribute { offset: 36, shader_location: 4, format: wgpu::VertexFormat::Uint32 },
             ],
         }
     }
 }
+
 
 pub struct RenderState {
     surface: wgpu::Surface<'static>,
@@ -51,12 +61,15 @@ pub struct RenderState {
     cache: Cache,
     text_atlas: TextAtlas,
     text_renderer: TextRenderer,
-    
     glyph_cache: HashMap<char, TextBuffer>,
-    
     bg_pipeline: wgpu::RenderPipeline,
     bg_vertices: Vec<BgVertex>,
     pub bg_buffer: Option<wgpu::Buffer>,
+    
+    uniform_buffer: wgpu::Buffer,
+    uniform_bind_group: wgpu::BindGroup,
+    start_time: Instant,
+
     pub config_state: KtermConfig,
     pub exact_font_width: f32,
     pub exact_font_height: f32,
@@ -110,6 +123,41 @@ impl RenderState {
         };
         surface.configure(&device, &config);
 
+        let initial_uniforms = ShaderUniforms {
+            resolution: [size.width as f32, size.height as f32],
+            time: 0.0,
+            opacity: 0.85, 
+        };
+
+        let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Uniform Buffer"),
+            contents: bytemuck::cast_slice(&[initial_uniforms]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let uniform_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+            label: Some("uniform_bind_group_layout"),
+        });
+
+        let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            layout: &uniform_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+            label: Some("uniform_bind_group"),
+        });
+
         let mut db = glyphon::fontdb::Database::new();
         db.load_system_fonts();
         db.load_font_data(include_bytes!("../../assets/FiraCodeNerdFont-Retina.ttf").to_vec());
@@ -147,12 +195,12 @@ impl RenderState {
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Background Shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/background.wgsl").into())
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/background.wgsl").into()),
         });
         
         let bg_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("BG Pipeline Layout"),
-            bind_group_layouts: &[],
+            bind_group_layouts: &[&uniform_bind_group_layout],
             push_constant_ranges: &[],
         });
         
@@ -170,7 +218,7 @@ impl RenderState {
                 entry_point: "fs_main",
                 targets: &[Some(wgpu::ColorTargetState {
                     format: surface_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -206,6 +254,9 @@ impl RenderState {
             bg_pipeline,
             bg_vertices: Vec::with_capacity(6000),
             bg_buffer: None,
+            uniform_buffer,
+            uniform_bind_group,
+            start_time: Instant::now(),
             config_state: kterm_config,
             exact_font_width,
             exact_font_height,
@@ -234,6 +285,14 @@ impl RenderState {
         if win_w == 0.0 || win_h == 0.0 {
             return Ok(());
         }
+
+        let time_sec = self.start_time.elapsed().as_secs_f32();
+        let uniforms = ShaderUniforms {
+            resolution: [win_w, win_h],
+            time: time_sec,
+            opacity: 0.85,
+        };
+        self.queue.write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[uniforms]));
 
         let font_width  = self.exact_font_width;
         let font_height = self.exact_font_height;
@@ -278,9 +337,82 @@ impl RenderState {
 
         let mut text_areas = Vec::new();
 
-        for y in 0..rows {
-            let row_top = margin_top + y as f32 * font_height;
+        let block_margin_x = 12.0; 
+        let block_padding_y = 4.0; 
+
+        let mut current_block_type = SemanticType::None;
+        let mut block_start_y = 0;
+
+        let mut push_block = |start_y: usize, end_y: usize, b_type: SemanticType, vertices: &mut Vec<BgVertex>| {
+            if b_type == SemanticType::None || start_y == end_y { return; }
+
+            let mut has_content = false;
+            for y_idx in start_y..end_y {
+                let screen = if terminal.use_alt_screen { &terminal.alt } else { &terminal.primary };
+                let grid_y = y_idx.saturating_sub(screen.scroll_offset).min(screen.rows.saturating_sub(1));
+                for cell in &screen.visible[grid_y].cells {
+                    if cell.c != ' ' && cell.c != '\0' {
+                        has_content = true;
+                        break;
+                    }
+                }
+                if has_content { break; }
+            }
+            if !has_content { return; }
+
+            let bg = match b_type {
+                SemanticType::Prompt | SemanticType::Input => self.config_state.colors.semantic_prompt,
+                SemanticType::Output => self.config_state.colors.semantic_output,
+                _ => return,
+            };
+
+            let raw_top = margin_top + start_y as f32 * font_height;
+            let raw_bottom = margin_top + end_y as f32 * font_height;
             
+            let top = raw_top + 2.0; 
+            let bottom = raw_bottom - 2.0;
+
+            if bottom <= top { return; }
+
+            let left = 4.0; 
+            let right = win_w - 4.0;
+
+            let w = right - left;
+            let h = bottom - top;
+
+            let ndc_l = (left / win_w) * 2.0 - 1.0;
+            let ndc_r = (right / win_w) * 2.0 - 1.0;
+            let ndc_t = 1.0 - (top / win_h) * 2.0;
+            let ndc_b = 1.0 - (bottom / win_h) * 2.0;
+
+            let c_color = [bg[0] as f32 / 255.0, bg[1] as f32 / 255.0, bg[2] as f32 / 255.0];
+            let size = [w, h];
+
+            vertices.extend_from_slice(&[
+                BgVertex { position: [ndc_l, ndc_t], color: c_color, uv: [0.0, 0.0], rect_size: size, is_sdf: 1 },
+                BgVertex { position: [ndc_l, ndc_b], color: c_color, uv: [0.0, 1.0], rect_size: size, is_sdf: 1 },
+                BgVertex { position: [ndc_r, ndc_t], color: c_color, uv: [1.0, 0.0], rect_size: size, is_sdf: 1 },
+                BgVertex { position: [ndc_r, ndc_t], color: c_color, uv: [1.0, 0.0], rect_size: size, is_sdf: 1 },
+                BgVertex { position: [ndc_l, ndc_b], color: c_color, uv: [0.0, 1.0], rect_size: size, is_sdf: 1 },
+                BgVertex { position: [ndc_r, ndc_b], color: c_color, uv: [1.0, 1.0], rect_size: size, is_sdf: 1 },
+            ]);
+        };
+        for y in 0..=rows {
+            let row_type = if y < rows {
+                let t = terminal.get_row_semantic_type(y);
+                if t == SemanticType::Input { SemanticType::Prompt } else { t }
+            } else {
+                SemanticType::None
+            };
+
+            if row_type != current_block_type || y == rows {
+                push_block(block_start_y, y, current_block_type, &mut self.bg_vertices);
+                current_block_type = row_type;
+                block_start_y = y;
+            }
+        }
+
+        for y in 0..rows {
             for x in 0..cols {
                 let cell = terminal.get_cell(x, y);
                 let blink_visible = if terminal.cursor_blink {
@@ -304,10 +436,10 @@ impl RenderState {
                 }
 
                 if bg != default_bg || (is_cursor && terminal.cursor_style == CursorStyle::Block) {
-                    let left   = (margin_left + x as f32 * font_width).floor();
-                    let right  = (margin_left + (x + 1) as f32 * font_width).ceil();
-                    let top    = row_top.floor();
-                    let bottom = (row_top + font_height).ceil();
+                    let left   = margin_left + x as f32 * font_width;
+                    let right  = left + font_width;
+                    let top    = margin_top + y as f32 * font_height;
+                    let bottom = top + font_height;
 
                     let ndc_l = (left   / win_w) * 2.0 - 1.0;
                     let ndc_r = (right  / win_w) * 2.0 - 1.0;
@@ -315,14 +447,15 @@ impl RenderState {
                     let ndc_b = 1.0 - (bottom / win_h) * 2.0;
 
                     let c_color = [bg[0] as f32 / 255.0, bg[1] as f32 / 255.0, bg[2] as f32 / 255.0];
+                    let zero_vec = [0.0, 0.0];
                     
                     self.bg_vertices.extend_from_slice(&[
-                        BgVertex { position: [ndc_l, ndc_t], color: c_color },
-                        BgVertex { position: [ndc_l, ndc_b], color: c_color },
-                        BgVertex { position: [ndc_r, ndc_t], color: c_color },
-                        BgVertex { position: [ndc_r, ndc_t], color: c_color },
-                        BgVertex { position: [ndc_l, ndc_b], color: c_color },
-                        BgVertex { position: [ndc_r, ndc_b], color: c_color },
+                        BgVertex { position: [ndc_l, ndc_t], color: c_color, uv: zero_vec, rect_size: zero_vec, is_sdf: 0 },
+                        BgVertex { position: [ndc_l, ndc_b], color: c_color, uv: zero_vec, rect_size: zero_vec, is_sdf: 0 },
+                        BgVertex { position: [ndc_r, ndc_t], color: c_color, uv: zero_vec, rect_size: zero_vec, is_sdf: 0 },
+                        BgVertex { position: [ndc_r, ndc_t], color: c_color, uv: zero_vec, rect_size: zero_vec, is_sdf: 0 },
+                        BgVertex { position: [ndc_l, ndc_b], color: c_color, uv: zero_vec, rect_size: zero_vec, is_sdf: 0 },
+                        BgVertex { position: [ndc_r, ndc_b], color: c_color, uv: zero_vec, rect_size: zero_vec, is_sdf: 0 },
                     ]);
                 }
 
@@ -333,10 +466,10 @@ impl RenderState {
                         self.config_state.colors.foreground[2] as f32 / 255.0,
                     ];
 
-                    let left   = (margin_left + x as f32 * font_width).floor();
-                    let right  = (margin_left + (x + 1) as f32 * font_width).ceil();
-                    let top    = row_top.floor();
-                    let bottom = (row_top + font_height).ceil();
+                    let left   = margin_left + x as f32 * font_width;
+                    let right  = left + font_width;
+                    let top    = margin_top + y as f32 * font_height;
+                    let bottom = top + font_height;
 
                     let (c_left, c_right, c_top, c_bottom) = match terminal.cursor_style {
                         CursorStyle::Underline => (left, right, bottom - 2.0, bottom),
@@ -349,13 +482,15 @@ impl RenderState {
                     let ndc_t = 1.0 - (c_top    / win_h) * 2.0;
                     let ndc_b = 1.0 - (c_bottom / win_h) * 2.0;
 
+                    let zero_vec = [0.0, 0.0];
+
                     self.bg_vertices.extend_from_slice(&[
-                        BgVertex { position: [ndc_l, ndc_t], color: cursor_color },
-                        BgVertex { position: [ndc_l, ndc_b], color: cursor_color },
-                        BgVertex { position: [ndc_r, ndc_t], color: cursor_color },
-                        BgVertex { position: [ndc_r, ndc_t], color: cursor_color },
-                        BgVertex { position: [ndc_l, ndc_b], color: cursor_color },
-                        BgVertex { position: [ndc_r, ndc_b], color: cursor_color },
+                        BgVertex { position: [ndc_l, ndc_t], color: cursor_color, uv: zero_vec, rect_size: zero_vec, is_sdf: 0 },
+                        BgVertex { position: [ndc_l, ndc_b], color: cursor_color, uv: zero_vec, rect_size: zero_vec, is_sdf: 0 },
+                        BgVertex { position: [ndc_r, ndc_t], color: cursor_color, uv: zero_vec, rect_size: zero_vec, is_sdf: 0 },
+                        BgVertex { position: [ndc_r, ndc_t], color: cursor_color, uv: zero_vec, rect_size: zero_vec, is_sdf: 0 },
+                        BgVertex { position: [ndc_l, ndc_b], color: cursor_color, uv: zero_vec, rect_size: zero_vec, is_sdf: 0 },
+                        BgVertex { position: [ndc_r, ndc_b], color: cursor_color, uv: zero_vec, rect_size: zero_vec, is_sdf: 0 },
                     ]);
                 }
 
@@ -426,7 +561,7 @@ impl RenderState {
                                 r: bg[0] as f64 / 255.0,
                                 g: bg[1] as f64 / 255.0,
                                 b: bg[2] as f64 / 255.0,
-                                a: 1.0,
+                                a: 0.85, 
                             }
                         }),
                         store: wgpu::StoreOp::Store,
@@ -439,6 +574,7 @@ impl RenderState {
 
             if let Some(bg_buf) = &self.bg_buffer {
                 render_pass.set_pipeline(&self.bg_pipeline);
+                render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
                 render_pass.set_vertex_buffer(0, bg_buf.slice(..));
                 render_pass.draw(0..self.bg_vertices.len() as u32, 0..1);
             }

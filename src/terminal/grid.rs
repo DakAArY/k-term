@@ -1,4 +1,13 @@
-use std::{cell, collections::VecDeque, ops::MulAssign};
+use std::{collections::VecDeque, vec};
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum SemanticType {
+    #[default]
+    None,
+    Prompt,
+    Input,
+    Output,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Cell {
@@ -11,6 +20,7 @@ pub struct Cell {
 pub struct Row {
     pub cells: Vec<Cell>,
     pub is_wrapped: bool,
+    pub semantic_type: SemanticType,
 }
 
 impl Row {
@@ -18,6 +28,7 @@ impl Row {
         Self {
             cells: vec![Cell { c: ' ', fg: def_fg, bg: def_bg }; cols],
             is_wrapped: false,
+            semantic_type: SemanticType::None,
         }
     }
 
@@ -28,6 +39,7 @@ impl Row {
             cell.bg = def_bg;
         }
         self.is_wrapped = false;
+        self.semantic_type = SemanticType::None;
     }
 }
 
@@ -157,10 +169,31 @@ impl Grid {
             return;
         }
 
-        let mut logical_lines: Vec<Vec<Cell>> = Vec::new();
-        let mut current_line = Vec::new();
+        let target_abs_y = self.scrollback.len() + self.cursor_y;
+        let mut current_abs_y = 0;
 
-        for row in self.scrollback.iter().chain(self.visible.iter()) {
+        let mut logical_lines: Vec<(Vec<Cell>, SemanticType)> = Vec::new();
+        let mut current_line = Vec::new();
+        let mut current_semantic = SemanticType::None;
+
+        let mut cursor_logical_idx = 0;
+        let mut cursor_logical_offset = 0;
+
+        let mut max_active_visible_row = self.cursor_y;
+        for (y, row) in self.visible.iter().enumerate() {
+            if y > max_active_visible_row {
+                let has_content = row.cells.iter().any(|c| c.c != ' ' || c.bg != def_bg || c.fg != def_fg);
+                if has_content {
+                    max_active_visible_row = y;
+                }
+            }
+        }
+
+        for row in self.scrollback.iter().chain(self.visible.iter().take(max_active_visible_row + 1)) {
+            if current_line.is_empty() {
+                current_semantic = row.semantic_type;
+            }
+
             let mut actual_len = row.cells.len();
             if !row.is_wrapped {
                 while actual_len > 0 {
@@ -172,34 +205,66 @@ impl Grid {
                 }
             }
 
+            if current_abs_y == target_abs_y {
+                cursor_logical_idx = logical_lines.len();
+                cursor_logical_offset = current_line.len() + self.cursor_x;
+            }
+
             current_line.extend_from_slice(&row.cells[..actual_len]);
 
             if !row.is_wrapped {
-                logical_lines.push(current_line);
+                logical_lines.push((current_line, current_semantic));
                 current_line = Vec::new();
             }
+            current_abs_y += 1;
         }
+        
         if !current_line.is_empty() {
-            logical_lines.push(current_line);
+            if current_abs_y == target_abs_y + 1 {
+                cursor_logical_idx = logical_lines.len();
+                cursor_logical_offset = current_line.len() + self.cursor_x; 
+            }
+            logical_lines.push((current_line, current_semantic));
         }
 
-        let mut new_all_rows:  Vec<Row> = Vec::with_capacity(logical_lines.len());
+        let mut new_all_rows: Vec<Row> = Vec::with_capacity(logical_lines.len());
+        let mut new_cursor_y = 0;
+        let mut new_cursor_x = self.cursor_x;
 
-        for line in logical_lines {
+        for (i, (line, sem_type)) in logical_lines.into_iter().enumerate() {
+            let is_cursor_line = i == cursor_logical_idx;
+
             if line.is_empty() {
-                new_all_rows.push(Row::new(new_cols, def_fg, def_bg));
+                let mut r = Row::new(new_cols, def_fg, def_bg);
+                r.semantic_type = sem_type;
+                if is_cursor_line {
+                    new_cursor_y = new_all_rows.len();
+                    new_cursor_x = 0;
+                }
+                new_all_rows.push(r);
                 continue;
             }
 
             let chunks: Vec<&[Cell]> = line.chunks(new_cols).collect();
             let chunk_count = chunks.len();
 
-            for (i, chunk) in chunks.into_iter().enumerate() {
+            for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
                 let mut new_row = Row::new(new_cols, def_fg, def_bg);
+                new_row.semantic_type = sem_type;
                 for (x, cell) in chunk.iter().enumerate() {
                     new_row.cells[x] = *cell; 
                 }
-                new_row.is_wrapped = i < chunk_count - 1;
+                new_row.is_wrapped = chunk_idx < chunk_count - 1;
+                
+                if is_cursor_line {
+                    let chunk_start = chunk_idx * new_cols;
+                    let chunk_end = chunk_start + new_cols;
+                    if cursor_logical_offset >= chunk_start && (cursor_logical_offset < chunk_end || chunk_idx == chunk_count - 1) {
+                        new_cursor_y = new_all_rows.len();
+                        new_cursor_x = cursor_logical_offset.saturating_sub(chunk_start).min(new_cols.saturating_sub(1));
+                    }
+                }
+                
                 new_all_rows.push(new_row);
             }
         }
@@ -212,10 +277,11 @@ impl Grid {
         let mut new_scrollback = std::collections::VecDeque::with_capacity(self.max_scrollback);
 
         let scrollback_start = total_rows.saturating_sub(visible_count).saturating_sub(scrollback_count);
-        for row in new_all_rows.into_iter().skip(scrollback_start) {
-            if new_visible.len() < visible_count && new_scrollback.len() == scrollback_count {
-                new_visible.push_back(row);
-            } else if new_scrollback.len() < scrollback_count {
+        let visible_start = total_rows.saturating_sub(visible_count);
+        
+        for (idx, row) in new_all_rows.into_iter().skip(scrollback_start).enumerate() {
+            let abs_idx = scrollback_start + idx;
+            if abs_idx < visible_start {
                 new_scrollback.push_back(row);
             } else {
                 new_visible.push_back(row);
@@ -231,7 +297,13 @@ impl Grid {
         self.visible = new_visible;
         self.scrollback = new_scrollback;
 
-        self.cursor_x = self.cursor_x.min(new_cols.saturating_sub(1));
+        self.cursor_x = new_cursor_x;
+        if new_cursor_y < visible_start {
+            self.cursor_y = 0; 
+        } else {
+            self.cursor_y = new_cursor_y - visible_start;
+        }
+        
         self.cursor_y = self.cursor_y.min(new_rows.saturating_sub(1));
         self.scroll_top = 0;
         self.scroll_bot = new_rows.saturating_sub(1);
