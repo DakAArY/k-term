@@ -23,5 +23,8 @@ bytemuck = { version = "1.25.0", features = ["derive"] }
 serde = { version = "1.0.228", features = ["derive"] }
 toml = "1.1.2"
 dirs = "6.0.0"
-arboard = "3.6.1"
+# Without this feature arboard only speaks X11 and never sees the clipboard of native Wayland apps.
+arboard = { version = "3.6.1", features = ["wayland-data-control"] }
 unicode-width = "0.2.2"
+png = "0.18"
+miniz_oxide = "0.8"

@@ -1,5 +1,6 @@
 mod app;
 pub mod config;
+pub mod panel;
 pub mod pty;
 pub mod render;
 pub mod terminal;
